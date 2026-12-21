@@ -1,113 +1,138 @@
 <!DOCTYPE html>
-<html lang="ko"><head><meta charset="utf-8"><title>핸드 시뮬레이터</title>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>핸드 시뮬레이터</title>
 <style>
-body{margin:0;background:#15131a;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
-canvas{display:block;width:100vw;height:100vh;object-fit:contain}
-#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#15131ae6;text-align:center;padding:20px}
+body{margin:0;overflow:hidden;background:#201c28;color:#fff;font-family:system-ui,sans-serif}
+#hud{position:fixed;top:12px;left:0;right:0;text-align:center;font-size:26px;font-weight:700;text-shadow:0 2px 4px #000;pointer-events:none}
+#hud small{display:block;font-size:18px;margin-top:4px}
+#cam{position:fixed;right:10px;bottom:10px;width:240px;border:3px solid #f55;border-radius:8px;display:none}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#15131ae8;text-align:center}
 button{font-size:18px;padding:12px 28px;border:0;border-radius:10px;background:#ffb53b;cursor:pointer}
 </style></head><body>
-<canvas id="c" width="960" height="720"></canvas>
+<div id="hud"></div><canvas id="cam" width="320" height="240"></canvas>
 <div id="ui"><h1>핸드 시뮬레이터</h1>
-<p>1단계: 엄지와 검지를 <b>꼬집어</b> 상자를 잡아 바구니에 넣기<br>
-2단계: 검지만 펴서 <b>총 모양</b>, 엄지를 접으면 발사!</p>
+<p>손을 움직이면 게임 속 손이 움직여. <b>위로 올리면 앞으로</b>, 내리면 뒤로.<br>
+<b>엄지와 검지를 붙이면</b> 잡기, 떼면 놓기.</p>
 <button id="start">카메라로 시작</button><button id="mouse">마우스로 테스트</button><div id="msg"></div></div>
 <video id="v" playsinline muted hidden></video>
 <script type="module">
-const W=960,H=720,cv=document.getElementById('c'),g=cv.getContext('2d'),v=document.getElementById('v'),ui=document.getElementById('ui'),msg=document.getElementById('msg');
-let lm=null,useCam=false,hands=[],boxes=[],targets=[],fx=[],stage=1,score=0,t0=0,end=0,last=0;
-const basket={x:720,y:560,w:200,h:130};
+import * as T from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+const $=i=>document.getElementById(i),v=$('v'),ui=$('ui'),msg=$('msg'),hud=$('hud'),cam2=$('cam'),g=cam2.getContext('2d');
+const ren=new T.WebGLRenderer({antialias:true});ren.shadowMap.enabled=true;document.body.prepend(ren.domElement);
+const scene=new T.Scene();scene.background=new T.Color(0x201c28);
+const cam=new T.PerspectiveCamera(65,1,.1,100);cam.position.set(0,7,7.5);cam.lookAt(0,0,-.5);
+function size(){ren.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.fov=cam.aspect<1.3?80:60;cam.updateProjectionMatrix()}
+size();addEventListener('resize',size);
+scene.add(new T.HemisphereLight(0xffffff,0x554466,1.6));
+const sun=new T.DirectionalLight(0xffffff,1.5);sun.position.set(3,10,4);sun.castShadow=true;
+Object.assign(sun.shadow.camera,{left:-10,right:10,top:10,bottom:-10});scene.add(sun);
+const mat=c=>new T.MeshStandardMaterial({color:c});
+function mesh(geo,c,x=0,y=0,z=0,parent=scene){const m=new T.Mesh(geo,mat(c));m.position.set(x,y,z);m.castShadow=m.receiveShadow=true;parent.add(m);return m}
+mesh(new T.BoxGeometry(14,.5,9),0x8a5a2b,0,-.25,0);
+const basket=new T.Group();basket.position.set(4.3,0,-.5);scene.add(basket);
+mesh(new T.BoxGeometry(3,.1,3),0x5a3a1a,0,.05,0,basket);
+for(const [x,z,w,d] of [[0,-1.5,3.1,.15],[0,1.5,3.1,.15],[-1.5,0,.15,3],[1.5,0,.15,3]])mesh(new T.BoxGeometry(w,1,d),0xe0a84e,x,.5,z,basket);
 const R=(a,b)=>a+Math.random()*(b-a);
-const d=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
-const newBox=()=>({x:R(80,520),y:R(100,300),vx:0,vy:0,s:70,held:null,c:`hsl(${R(0,360)|0} 75% 60%)`});
-const newTarget=()=>({x:R(100,860),y:R(100,450),r:45,vx:R(-150,150)});
-function reset(){stage=1;score=0;end=0;boxes=[newBox(),newBox(),newBox()];targets=[];hands=[];t0=performance.now();ui.hidden=true;ui.style.display='none';requestAnimationFrame(loop)}
-document.getElementById('start').onclick=async()=>{
+let items=[],targets=[],hands={},stage=1,score=0,t0=0,end=0,useCam=false,lm=null,lastVideo=-1,running=false;
+function spawn(m){m.position.set(R(-4.5,1),.6,R(-2,2));m.userData={vy:0,owner:null}}
+function makeItem(){const k=items.length;const geo=[new T.BoxGeometry(1,1,1),new T.SphereGeometry(.6,24,16),new T.CylinderGeometry(.5,.5,1.1,24)][k%3];const m=mesh(geo,[0xe5533d,0x3da5e5,0x6fd35a][k%3]);spawn(m);items.push(m)}
+for(let i=0;i<3;i++)makeItem();
+function makeTarget(){const t=new T.Group();[[.8,0xffffff],[.55,0xe33333],[.25,0xffffff]].forEach(([r,c],i)=>{const m=mesh(new T.CylinderGeometry(r,r,.1,32),c,0,0,i*.03,t);m.rotation.x=Math.PI/2});scene.add(t);t.position.set(R(-5,5),R(1,3.5),-4);t.userData.v=R(1,2.5)*(Math.random()<.5?-1:1);targets.push(t)}
+const bones=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const Y=new T.Vector3(0,1,0),skin=0xf0b48c;
+function makeHand(){
+  const root=new T.Group();scene.add(root);
+  const joints=[...Array(21)].map(()=>mesh(new T.SphereGeometry(.17,12,8),skin,0,0,0,root));
+  const rods=bones.map(()=>mesh(new T.CylinderGeometry(.15,.15,1,10),skin,0,0,0,root));
+  const aim=mesh(new T.TorusGeometry(.35,.06,8,32),0xffffff);aim.castShadow=false;
+  return {root,joints,rods,aim,pos:new T.Vector3(0,1.5,1),pinch:false,was:false,held:null,seen:0,pts:null}
+}
+function pose(h,pts){
+  h.joints.forEach((j,i)=>j.position.copy(pts[i]));
+  bones.forEach(([a,b],i)=>{const d=pts[b].clone().sub(pts[a]),r=h.rods[i];r.position.copy(pts[a]).addScaledVector(d,.5);r.scale.y=d.length()||.001;r.quaternion.setFromUnitVectors(Y,d.normalize())})
+}
+function setHand(key,cx,cy,pinch,shape){
+  const h=hands[key]??=makeHand();
+  const nx=T.MathUtils.clamp((cx-.5)*1.5,-.5,.5),ny=T.MathUtils.clamp((cy-.5)*1.6,-.5,.5);
+  const want=new T.Vector3(nx*12,pinch?1.1:1.8,ny*7);
+  h.pos.lerp(want,h.seen?.4:1);h.pinch=pinch;h.seen=performance.now();
+  pose(h,shape.map(s=>s.clone().add(h.pos)));
+}
+const mouse={x:.5,y:.5,down:false};
+addEventListener('pointermove',e=>{mouse.x=e.clientX/innerWidth;mouse.y=e.clientY/innerHeight});
+addEventListener('pointerdown',e=>{mouse.x=e.clientX/innerWidth;mouse.y=e.clientY/innerHeight;mouse.down=true});
+addEventListener('pointerup',()=>mouse.down=false);
+const fake=[[0,0],[-.35,-.2],[-.55,-.5],[-.55,-.8],[-.4,-1],[-.3,-.9],[-.3,-1.3],[-.3,-1.6],[-.3,-1.85],[0,-.95],[0,-1.4],[0,-1.75],[0,-2],[.28,-.9],[.28,-1.3],[.28,-1.6],[.28,-1.85],[.52,-.75],[.52,-1.05],[.52,-1.3],[.52,-1.5]].map(([x,z])=>new T.Vector3(x,0,z+1));
+const P=(a,b)=>Math.hypot((a.x-b.x)*4/3,a.y-b.y,((a.z||0)-(b.z||0))*4/3);
+function track(){
+  if(!useCam){setHand('mouse',mouse.x,mouse.y,mouse.down,fake);return}
+  if(v.readyState<2||v.currentTime===lastVideo)return;lastVideo=v.currentTime;
+  const res=lm.detectForVideo(v,performance.now());
+  g.save();g.translate(320,0);g.scale(-1,1);g.drawImage(v,0,0,320,240);
+  res.landmarks.forEach(l=>l.forEach(q=>{g.fillStyle='#4f4';g.fillRect(q.x*320-2,q.y*240-2,5,5)}));g.restore();
+  cam2.style.borderColor=res.landmarks.length?'#4f4':'#f55';
+  res.landmarks.forEach((l,i)=>{
+    const key=res.handedness[i][0].categoryName,old=hands[key];
+    const s=P(l[0],l[9])||.1,ratio=P(l[4],l[8])/s;
+    const pinch=old?.pinch?ratio<.7:ratio<.45;
+    const k=1.3/s;
+    const shape=l.map(q=>{const x=-(q.x-l[9].x)*4/3*k,y=(q.y-l[9].y)*k,z=(q.z-l[9].z)*4/3*k;return new T.Vector3(x,-z*.7,y)});
+    const mid={x:(l[0].x+l[9].x)/2,y:(l[0].y+l[9].y)/2};
+    setHand(key,1-mid.x,mid.y,pinch,shape);
+  });
+}
+const flat=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z);
+function update(dt){
+  const now=performance.now();
+  for(const h of Object.values(hands)){
+    const on=now-h.seen<300;h.root.visible=on;h.aim.visible=false;
+    if(!on){if(h.held){h.held.userData.owner=null;h.held=null}h.was=false;h.pinch=false;continue}
+    const click=h.pinch&&!h.was;h.was=h.pinch;
+    if(stage===1){
+      let near=null,best=1.8;
+      for(const m of items)if(!m.userData.owner&&flat(m.position,h.pos)<best){near=m;best=flat(m.position,h.pos)}
+      if(click&&near&&!h.held){h.held=near;near.userData.owner=h}
+      if(h.held){
+        h.held.position.lerp(new T.Vector3(h.pos.x,1.6,h.pos.z),.6);h.held.userData.vy=0;
+        if(!h.pinch){h.held.userData.owner=null;h.held=null}
+      }
+      const t=h.held||near;h.aim.visible=!!t;
+      if(t){h.aim.position.set(t.position.x,.08,t.position.z);h.aim.rotation.set(Math.PI/2,0,0);h.aim.scale.setScalar(2.2)}
+    }else{
+      h.aim.visible=true;h.aim.rotation.set(0,0,0);h.aim.scale.setScalar(1);
+      h.aim.position.set(h.pos.x*.9,T.MathUtils.clamp(2.25-h.pos.z*.75,.4,4.5),-3.8);
+      if(click&&!end)for(const t of targets)if(Math.hypot(t.position.x-h.aim.position.x,t.position.y-h.aim.position.y)<1){score++;t.position.x=R(-5,5);t.position.y=R(1,3.5);break}
+    }
+  }
+  if(stage===1){
+    for(const m of items){
+      if(m.userData.owner)continue;
+      const inside=Math.abs(m.position.x-basket.position.x)<1.8&&Math.abs(m.position.z-basket.position.z)<1.8;
+      m.userData.vy-=18*dt;m.position.y+=m.userData.vy*dt;
+      if(m.position.y<=.6){m.position.y=.6;m.userData.vy=0;if(inside){score++;spawn(m)}}
+    }
+    if(score>=5){stage=2;items.forEach(m=>scene.remove(m));basket.visible=false;for(const h of Object.values(hands))h.held=null;for(let i=0;i<3;i++)makeTarget()}
+  }else{
+    for(const t of targets){t.position.x+=t.userData.v*dt;if(Math.abs(t.position.x)>5.5){t.position.x=Math.sign(t.position.x)*5.5;t.userData.v*=-1}}
+    if(score>=15&&!end)end=(now-t0)/1000;
+  }
+  const seen=Object.values(hands).some(h=>h.root.visible);
+  const tip=!seen?'손이 안 보여! 카메라 앞에 손바닥을 펴 줘':stage===1?'도형 위로 손 이동 → 꼬집기 → 오른쪽 바구니 위에서 놓기':'조준하고 꼬집으면 발사';
+  hud.innerHTML=end?`클리어! ${end.toFixed(1)}초<small>R 키로 다시 하기</small>`:`${stage===1?`바구니에 넣기 ${score}/5`:`과녁 쏘기 ${score-5}/10`}<small>${tip}</small>`;
+}
+let last=0;
+function loop(now){const dt=Math.min(.05,(now-last)/1000);last=now;track();update(dt);ren.render(scene,cam);requestAnimationFrame(loop)}
+ren.render(scene,cam);
+function go(){ui.style.display='none';t0=performance.now();if(!running){running=true;requestAnimationFrame(loop)}}
+addEventListener('keydown',e=>{if(e.code==='KeyR'&&end)location.reload()});
+$('mouse').onclick=e=>{e.stopPropagation();useCam=false;go()};
+$('start').onclick=async()=>{
   try{
-    msg.textContent='손 인식 모델 불러오는 중...';
+    msg.textContent='손 인식 모델 불러오는 중... (처음엔 조금 걸려)';
     const {HandLandmarker,FilesetResolver}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
     const fs=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
     lm=await HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},runningMode:'VIDEO',numHands:2});
-    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:960,height:720}});
-    await v.play();useCam=true;reset();
-  }catch(e){msg.textContent='시작 실패: '+e.message}
+    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480}});
+    await v.play();useCam=true;cam2.style.display='block';go();
+  }catch(e){msg.textContent='시작 실패: '+e.name+' '+e.message}
 };
-const mouse={x:480,y:360,down:false,click:false};
-document.getElementById('mouse').onclick=()=>{useCam=false;reset()};
-function pos(e){const k=Math.min(innerWidth/W,innerHeight/H);mouse.x=(e.clientX-(innerWidth-W*k)/2)/k;mouse.y=(e.clientY-(innerHeight-H*k)/2)/k}
-addEventListener('pointermove',pos);
-addEventListener('pointerdown',e=>{pos(e);mouse.down=mouse.click=true});
-addEventListener('pointerup',()=>mouse.down=false);
-addEventListener('keydown',e=>{if(e.key==='r'&&end)reset()});
-
-function detect(now){
-  if(!useCam){hands=[{p:null,pinch:mouse.down,at:{x:mouse.x,y:mouse.y},gun:true,fire:mouse.click,aim:{x:mouse.x,y:mouse.y}}];mouse.click=false;return}
-  if(v.readyState<2)return;
-  const res=lm.detectForVideo(v,now),old=hands;
-  hands=res.landmarks.map((l,i)=>{
-    const p=l.map(q=>({x:(1-q.x)*W,y:q.y*H}));
-    const size=d(p[0],p[9])||1, name=res.handedness[i][0].categoryName;
-    const prev=old.find(h=>h.name===name);
-    const ext=(tip,mid)=>d(p[tip],p[0])>d(p[mid],p[0])*1.15;
-    const gun=ext(8,6)&&!ext(12,10)&&!ext(16,14)&&!ext(20,18);
-    const pr=d(p[4],p[8])/size, pinch=prev?.pinch?pr<0.55:pr<0.35;
-    const tr=d(p[4],p[5])/size, cocked=tr>0.65?true:tr<0.45?false:!!prev?.cocked;
-    const fire=gun&&prev?.cocked&&!cocked;
-    const aim={x:p[8].x+(p[8].x-p[5].x)*1.2,y:p[8].y+(p[8].y-p[5].y)*1.2};
-    const sm=prev?{x:prev.aim.x*.6+aim.x*.4,y:prev.aim.y*.6+aim.y*.4}:aim;
-    return {name,p,pinch,gun,cocked,fire,aim:sm,at:{x:(p[4].x+p[8].x)/2,y:(p[4].y+p[8].y)/2}};
-  });
-}
-function update(dt,now){
-  if(end)return;
-  if(stage===1){
-    for(const b of boxes){
-      if(b.held!==null){
-        const h=hands[b.held.i];
-        if(h&&h.pinch&&h.name===b.held.name){b.vx=(h.at.x-b.x)/dt*.5;b.vy=(h.at.y-b.y)/dt*.5;b.x=h.at.x;b.y=h.at.y;continue}
-        b.held=null;
-      }
-      const i=hands.findIndex((h,i)=>h.pinch&&Math.abs(h.at.x-b.x)<b.s&&Math.abs(h.at.y-b.y)<b.s&&!boxes.some(o=>o.held?.i===i));
-      if(i>=0){b.held={i,name:hands[i].name};continue}
-      b.vy+=1400*dt;b.x+=Math.max(-900,Math.min(900,b.vx))*dt;b.y+=Math.min(1100,b.vy)*dt;
-      if(b.x<35||b.x>W-35){b.vx*=-.6;b.x=Math.max(35,Math.min(W-35,b.x))}
-      if(b.y>H-35){b.y=H-35;b.vy*=-.35;b.vx*=.85}
-      if(b.x>basket.x&&b.x<basket.x+basket.w&&b.y>basket.y+40){score++;Object.assign(b,newBox())}
-    }
-    if(score>=5){stage=2;targets=[newTarget(),newTarget(),newTarget()]}
-  }else{
-    for(const t of targets){t.x+=t.vx*dt;if(t.x<50||t.x>W-50){t.vx*=-1;t.x=Math.max(50,Math.min(W-50,t.x))}}
-    for(const h of hands)if(h.fire){
-      fx.push({x:h.aim.x,y:h.aim.y,t:.15});
-      for(const t of targets)if(d(h.aim,t)<t.r){score++;Object.assign(t,newTarget());break}
-    }
-    if(score>=15)end=(now-t0)/1000;
-  }
-}
-const bones=[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
-function circle(x,y,r,c){g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill()}
-function text(s,x,y,n=28){g.font=`bold ${n}px system-ui`;g.textAlign='center';g.fillStyle='#000';g.fillText(s,x+2,y+2);g.fillStyle='#fff';g.fillText(s,x,y)}
-function draw(dt,now){
-  g.fillStyle='#2b2635';g.fillRect(0,0,W,H);
-  if(useCam){g.save();g.translate(W,0);g.scale(-1,1);g.globalAlpha=.4;g.drawImage(v,0,0,W,H);g.restore()}
-  if(stage===1){
-    g.fillStyle='#8a5a2b';g.fillRect(basket.x,basket.y,basket.w,basket.h);text('바구니',basket.x+100,basket.y+75);
-    for(const b of boxes){g.fillStyle=b.c;g.fillRect(b.x-35,b.y-35,70,70)}
-  }else for(const t of targets){circle(t.x,t.y,t.r,'#fff');circle(t.x,t.y,30,'#e33');circle(t.x,t.y,12,'#fff')}
-  for(const h of hands){
-    if(h.p){
-      g.lineCap=g.lineJoin='round';g.strokeStyle='#f2b98f';g.lineWidth=28;
-      for(const f of bones){g.beginPath();f.forEach((i,n)=>n?g.lineTo(h.p[i].x,h.p[i].y):g.moveTo(h.p[i].x,h.p[i].y));g.stroke()}
-    }
-    if(stage===2&&h.gun){g.strokeStyle='#ffdd33';g.lineWidth=4;g.beginPath();g.arc(h.aim.x,h.aim.y,18,0,7);g.stroke()}
-    else circle(h.at.x,h.at.y,10,h.pinch?'#5f5':'#fff');
-  }
-  fx=fx.filter(f=>(f.t-=dt)>0);for(const f of fx)circle(f.x,f.y,30,'#ffcc33');
-  text(stage===1?`1단계: 상자 넣기 ${score}/5`:`2단계: 과녁 쏘기 ${score-5}/10`,W/2,45);
-  text(`${(end||(now-t0)/1000).toFixed(1)}초`,W-80,45,24);
-  if(end){text(`클리어! 기록 ${end.toFixed(1)}초`,W/2,H/2,48);text('R 키로 다시 하기',W/2,H/2+50)}
-}
-function loop(now){
-  const dt=Math.min(.05,Math.max(.001,(now-last)/1000));last=now;
-  detect(now);update(dt,now);draw(dt,now);requestAnimationFrame(loop);
-}
 </script></body></html>
