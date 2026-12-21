@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><title>핸드 시뮬레이터</title>
+<style>
+body{margin:0;background:#15131a;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh;object-fit:contain}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#15131ae6;text-align:center;padding:20px}
+button{font-size:18px;padding:12px 28px;border:0;border-radius:10px;background:#ffb53b;cursor:pointer}
+</style></head><body>
+<canvas id="c" width="960" height="720"></canvas>
+<div id="ui"><h1>핸드 시뮬레이터</h1>
+<p>1단계: 엄지와 검지를 <b>꼬집어</b> 상자를 잡아 바구니에 넣기<br>
+2단계: 검지만 펴서 <b>총 모양</b>, 엄지를 접으면 발사!</p>
+<button id="start">카메라로 시작</button><button id="mouse">마우스로 테스트</button><div id="msg"></div></div>
+<video id="v" playsinline muted hidden></video>
+<script type="module">
+const W=960,H=720,cv=document.getElementById('c'),g=cv.getContext('2d'),v=document.getElementById('v'),ui=document.getElementById('ui'),msg=document.getElementById('msg');
+let lm=null,useCam=false,hands=[],boxes=[],targets=[],fx=[],stage=1,score=0,t0=0,end=0,last=0;
+const basket={x:720,y:560,w:200,h:130};
+const R=(a,b)=>a+Math.random()*(b-a);
+const d=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const newBox=()=>({x:R(80,520),y:R(100,300),vx:0,vy:0,s:70,held:null,c:`hsl(${R(0,360)|0} 75% 60%)`});
+const newTarget=()=>({x:R(100,860),y:R(100,450),r:45,vx:R(-150,150)});
+function reset(){stage=1;score=0;end=0;boxes=[newBox(),newBox(),newBox()];targets=[];hands=[];t0=performance.now();ui.hidden=true;ui.style.display='none';requestAnimationFrame(loop)}
+document.getElementById('start').onclick=async()=>{
+  try{
+    msg.textContent='손 인식 모델 불러오는 중...';
+    const {HandLandmarker,FilesetResolver}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    lm=await HandLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},runningMode:'VIDEO',numHands:2});
+    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:960,height:720}});
+    await v.play();useCam=true;reset();
+  }catch(e){msg.textContent='시작 실패: '+e.message}
+};
+const mouse={x:480,y:360,down:false,click:false};
+document.getElementById('mouse').onclick=()=>{useCam=false;reset()};
+function pos(e){const k=Math.min(innerWidth/W,innerHeight/H);mouse.x=(e.clientX-(innerWidth-W*k)/2)/k;mouse.y=(e.clientY-(innerHeight-H*k)/2)/k}
+addEventListener('pointermove',pos);
+addEventListener('pointerdown',e=>{pos(e);mouse.down=mouse.click=true});
+addEventListener('pointerup',()=>mouse.down=false);
+addEventListener('keydown',e=>{if(e.key==='r'&&end)reset()});
+
+function detect(now){
+  if(!useCam){hands=[{p:null,pinch:mouse.down,at:{x:mouse.x,y:mouse.y},gun:true,fire:mouse.click,aim:{x:mouse.x,y:mouse.y}}];mouse.click=false;return}
+  if(v.readyState<2)return;
+  const res=lm.detectForVideo(v,now),old=hands;
+  hands=res.landmarks.map((l,i)=>{
+    const p=l.map(q=>({x:(1-q.x)*W,y:q.y*H}));
+    const size=d(p[0],p[9])||1, name=res.handedness[i][0].categoryName;
+    const prev=old.find(h=>h.name===name);
+    const ext=(tip,mid)=>d(p[tip],p[0])>d(p[mid],p[0])*1.15;
+    const gun=ext(8,6)&&!ext(12,10)&&!ext(16,14)&&!ext(20,18);
+    const pr=d(p[4],p[8])/size, pinch=prev?.pinch?pr<0.55:pr<0.35;
+    const tr=d(p[4],p[5])/size, cocked=tr>0.65?true:tr<0.45?false:!!prev?.cocked;
+    const fire=gun&&prev?.cocked&&!cocked;
+    const aim={x:p[8].x+(p[8].x-p[5].x)*1.2,y:p[8].y+(p[8].y-p[5].y)*1.2};
+    const sm=prev?{x:prev.aim.x*.6+aim.x*.4,y:prev.aim.y*.6+aim.y*.4}:aim;
+    return {name,p,pinch,gun,cocked,fire,aim:sm,at:{x:(p[4].x+p[8].x)/2,y:(p[4].y+p[8].y)/2}};
+  });
+}
+function update(dt,now){
+  if(end)return;
+  if(stage===1){
+    for(const b of boxes){
+      if(b.held!==null){
+        const h=hands[b.held.i];
+        if(h&&h.pinch&&h.name===b.held.name){b.vx=(h.at.x-b.x)/dt*.5;b.vy=(h.at.y-b.y)/dt*.5;b.x=h.at.x;b.y=h.at.y;continue}
+        b.held=null;
+      }
+      const i=hands.findIndex((h,i)=>h.pinch&&Math.abs(h.at.x-b.x)<b.s&&Math.abs(h.at.y-b.y)<b.s&&!boxes.some(o=>o.held?.i===i));
+      if(i>=0){b.held={i,name:hands[i].name};continue}
+      b.vy+=1400*dt;b.x+=Math.max(-900,Math.min(900,b.vx))*dt;b.y+=Math.min(1100,b.vy)*dt;
+      if(b.x<35||b.x>W-35){b.vx*=-.6;b.x=Math.max(35,Math.min(W-35,b.x))}
+      if(b.y>H-35){b.y=H-35;b.vy*=-.35;b.vx*=.85}
+      if(b.x>basket.x&&b.x<basket.x+basket.w&&b.y>basket.y+40){score++;Object.assign(b,newBox())}
+    }
+    if(score>=5){stage=2;targets=[newTarget(),newTarget(),newTarget()]}
+  }else{
+    for(const t of targets){t.x+=t.vx*dt;if(t.x<50||t.x>W-50){t.vx*=-1;t.x=Math.max(50,Math.min(W-50,t.x))}}
+    for(const h of hands)if(h.fire){
+      fx.push({x:h.aim.x,y:h.aim.y,t:.15});
+      for(const t of targets)if(d(h.aim,t)<t.r){score++;Object.assign(t,newTarget());break}
+    }
+    if(score>=15)end=(now-t0)/1000;
+  }
+}
+const bones=[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+function circle(x,y,r,c){g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill()}
+function text(s,x,y,n=28){g.font=`bold ${n}px system-ui`;g.textAlign='center';g.fillStyle='#000';g.fillText(s,x+2,y+2);g.fillStyle='#fff';g.fillText(s,x,y)}
+function draw(dt,now){
+  g.fillStyle='#2b2635';g.fillRect(0,0,W,H);
+  if(useCam){g.save();g.translate(W,0);g.scale(-1,1);g.globalAlpha=.4;g.drawImage(v,0,0,W,H);g.restore()}
+  if(stage===1){
+    g.fillStyle='#8a5a2b';g.fillRect(basket.x,basket.y,basket.w,basket.h);text('바구니',basket.x+100,basket.y+75);
+    for(const b of boxes){g.fillStyle=b.c;g.fillRect(b.x-35,b.y-35,70,70)}
+  }else for(const t of targets){circle(t.x,t.y,t.r,'#fff');circle(t.x,t.y,30,'#e33');circle(t.x,t.y,12,'#fff')}
+  for(const h of hands){
+    if(h.p){
+      g.lineCap=g.lineJoin='round';g.strokeStyle='#f2b98f';g.lineWidth=28;
+      for(const f of bones){g.beginPath();f.forEach((i,n)=>n?g.lineTo(h.p[i].x,h.p[i].y):g.moveTo(h.p[i].x,h.p[i].y));g.stroke()}
+    }
+    if(stage===2&&h.gun){g.strokeStyle='#ffdd33';g.lineWidth=4;g.beginPath();g.arc(h.aim.x,h.aim.y,18,0,7);g.stroke()}
+    else circle(h.at.x,h.at.y,10,h.pinch?'#5f5':'#fff');
+  }
+  fx=fx.filter(f=>(f.t-=dt)>0);for(const f of fx)circle(f.x,f.y,30,'#ffcc33');
+  text(stage===1?`1단계: 상자 넣기 ${score}/5`:`2단계: 과녁 쏘기 ${score-5}/10`,W/2,45);
+  text(`${(end||(now-t0)/1000).toFixed(1)}초`,W-80,45,24);
+  if(end){text(`클리어! 기록 ${end.toFixed(1)}초`,W/2,H/2,48);text('R 키로 다시 하기',W/2,H/2+50)}
+}
+function loop(now){
+  const dt=Math.min(.05,Math.max(.001,(now-last)/1000));last=now;
+  detect(now);update(dt,now);draw(dt,now);requestAnimationFrame(loop);
+}
+</script></body></html>
